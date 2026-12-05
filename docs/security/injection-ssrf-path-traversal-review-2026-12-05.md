@@ -13,7 +13,50 @@ injection, malicious repo content) can reach the sink.
 
 ## Validated findings (MEDIUM+)
 
-### 1. HIGH — Cloud-metadata SSRF bypass via redirects / post-goto navigations
+### 1. HIGH — Tunnel `file://` reads project/temp files (bypasses TEMP-only /file policy)
+
+**Location:** `browse/src/url-validation.ts` (`file:` branch + `validateReadPath`);
+`browse/src/server.ts` (`TUNNEL_COMMANDS`, `TUNNEL_PATHS`, `GET /file`);
+default `/pair` scopes omit `domains`.
+
+**Title:** Remote pair-agent can exfiltrate cwd/TEMP_DIR via `file://` + `text`/`html`
+
+**Description:**
+`GET /file` is deliberately **not** on the tunnel allowlist and
+`validateTempPath` restricts remote file serving to `TEMP_DIR` only — comments
+call out preventing project-file exfil. But tunnel `goto`/`newtab` still accept
+`file://` URLs under `SAFE_DIRECTORIES` (`TEMP_DIR` **and** `process.cwd()`).
+Default pairing does not set `domains`, so `checkDomain` is a no-op. A remote
+session can `goto file:///<cwd>/.env` (or any readable file under the repo /
+`/tmp`) and read the body with tunnel-allowed `text` / `html` / `snapshot`.
+
+**Impact:**
+Internet-facing pair-agent sessions (stolen/leaked setup key or malicious remote
+agent) can read secrets and source from the project tree and temp dir, defeating
+the TEMP-only remote file policy.
+
+**Attack path:**
+1. User runs `/pair-agent` with ngrok; setup key / tunnel URL leaks or remote is hostile.
+2. `POST /connect` → session token (default scopes, no domain list).
+3. `goto` `file:///<absolute-path-under-cwd>/.env` (passes `validateReadPath`).
+4. `text` or `html` returns file contents over the tunnel.
+
+**Evidence:**
+- ```242:269:browse/src/url-validation.ts``` — `file:` allowed after `validateReadPath`
+- ```15:16:browse/src/path-security.ts``` — SAFE_DIRECTORIES = TEMP + cwd; TEMP_ONLY for `/file`
+- ```290:323:browse/src/server.ts``` — tunnel paths = `/connect`,`/command`; commands include `goto`,`text`,`html`
+- ```2696:2716:browse/src/server.ts``` — `/file` uses `validateTempPath` (not on tunnel)
+- ```2375:2385:browse/src/server.ts``` — default pair scopes; `domains` optional
+
+**Remediation:**
+- On `surface === 'tunnel'`, reject `file:` in `validateNavigationUrl` (or force
+  TEMP_ONLY realpath checks).
+- Or require explicit `--domain` / deny-by-default domains for pair tokens and
+  treat `file:` as disallowed unless allowlisted.
+
+---
+
+### 2. HIGH — Cloud-metadata SSRF bypass via redirects / post-goto navigations
 
 **Location:** `browse/src/url-validation.ts` (`validateNavigationUrl`); sinks in
 `browse/src/write-commands.ts` (`goto`, `download`, `scrape`),
@@ -76,7 +119,42 @@ redirects after a single `validateNavigationUrl(url)` on the first hop
 
 ---
 
-### 2. MEDIUM — `upload` skips realpath for relative paths (symlink escape)
+### 3. MEDIUM — Tunnel disk writes via `screenshot` / `snapshot` paths
+
+**Location:** `browse/src/server.ts` `canDispatchOverTunnel` / `TUNNEL_COMMANDS`;
+`browse/src/meta-commands.ts` `screenshot`; `browse/src/snapshot.ts` annotate paths.
+
+**Title:** Tunnel blocks `--out` but still allows path-based screenshot writes
+
+**Description:**
+Comments and tunnel error hints say disk write / `--out` is never allowed over
+the tunnel. `canDispatchOverTunnel` only rejects invocations with `--out`.
+`screenshot` (tunnel-allowed) still accepts a positional output path and writes
+PNG under `SAFE_DIRECTORIES` after `validateOutputPath`. Snapshot annotate
+flags can likewise write under those dirs.
+
+**Impact:**
+Remote pair sessions can create/overwrite files in the project cwd or `/tmp`
+(e.g. clobber configs, plant content for later `file://` read). Weaker than
+arbitrary path write, but contradicts the stated tunnel capability boundary.
+
+**Attack path:**
+1. Paired remote: `screenshot /path/under/cwd/owned.png` (or default `/tmp/...`).
+2. File written on the host; combine with finding #1 to round-trip content.
+
+**Evidence:**
+- ```332:341:browse/src/server.ts``` — only `--out` gated
+- ```313:323:browse/src/server.ts``` — `screenshot` in `TUNNEL_COMMANDS`
+- ```440:494:browse/src/meta-commands.ts``` — path arg → `validateOutputPath` → write
+
+**Remediation:**
+- On tunnel surface, force `--base64` (or TEMP_DIR-only fixed names) for
+  screenshot/snapshot; reject caller-supplied paths.
+- Extend `canDispatchOverTunnel` to deny path-bearing write shapes, not just `--out`.
+
+---
+
+### 4. MEDIUM — `upload` skips realpath for relative paths (symlink escape)
 
 **Location:** `browse/src/write-commands.ts` case `upload` (~601–614)
 
@@ -134,7 +212,9 @@ Note: `upload` is **not** in `TUNNEL_COMMANDS` (local / non-tunnel only).
 | Tunnel `eval` | Requires admin (default on pair) + file under SAFE_DIRECTORIES; executes in **page** JS sandbox, not Node; `--out` blocked on tunnel |
 | YAML/JSON `JSON.parse` of configs/state | Data-only; no `yaml.load` code execution, no `vm`/`Function` on untrusted input |
 | make-pdf / design HTML | Cover/TOC strings `escapeHtml`'d; chapter body is trusted rendered markdown pipeline (local CLI) |
-| DNS rebinding TOCTOU alone | Real residual risk but subsumed by finding #1 (redirect/JS nav already bypass without rebinding); fail-open on DNS errors is a hardening gap, not a standalone MEDIUM without a working PoC beyond #1 |
+| DNS rebinding TOCTOU alone | Residual risk subsumed by finding #2 (redirect/JS nav already bypasses without rebinding); DNS fail-open is a hardening gap |
+| `--domain` bypass via in-page nav | Real when domains are set; same root cause as finding #2; default pair has empty domains so checkDomain is unused until operators pass `--domain` |
+| iOS Tailnet WhoIs / bind `127.0.0.1` | Default bind fails closed for remote peers unless Tailscale Serve is configured; not validated as reachable MEDIUM in stock config |
 
 ---
 
