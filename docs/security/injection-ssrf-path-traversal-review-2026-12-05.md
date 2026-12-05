@@ -220,8 +220,8 @@ Note: `upload` is **not** in `TUNNEL_COMMANDS` (local / non-tunnel only).
 
 ## Suggested follow-ups (hardening, not scored)
 
-- Re-validate or deny metadata on every redirect hop for `download`/`scrape` even
-  when fixing #1’s navigation interceptor.
-- Align `upload` with `validateReadPath`.
+- Re-validate or deny metadata on every redirect hop for `download`/`scrape` as
+  part of fixing finding #2’s navigation interceptor.
+- Align `upload` with `validateReadPath` (finding #4).
 - Consider dropping `eval` from `TUNNEL_COMMANDS` unless `--admin` was explicit
   (today default pair scopes already include admin).
